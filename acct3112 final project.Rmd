@@ -1,0 +1,728 @@
+---
+title: "Monitoring or Advising? Board Busyness, Valuation, and Financial Reporting Quality"
+subtitle: "ACCT 3112 Accounting Data Management and Analytics - Final Project"
+author: "Chan Yu Yan & Cheung Cho Lam"
+date: "`r Sys.Date()`"
+output: 
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+fontsize: 12pt
+geometry: margin=1in
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,     
+  message = FALSE,   
+  warning = FALSE    
+)
+
+library(tidyverse)
+library(lubridate)
+library(DBI)
+library(RPostgres)
+library(knitr)
+library(kableExtra)
+```
+
+```{r pull-all-wrds-datasets, eval=FALSE, include=FALSE}
+# Run ONCE manually to save all 4 raw tables into data/
+# eval=FALSE prevents re-querying WRDS every time you knit
+wrds <- dbConnect(
+  Postgres(),
+  host     = "wrds-pgdata.wharton.upenn.edu",
+  port     = 9737,
+  dbname   = "wrds",
+  sslmode  = "require",
+  user     = "caydencheung",
+  password = rstudioapi::askForPassword("WRDS Password")
+)
+
+dir.create("data", showWarnings = FALSE)
+
+# 1. Compustat Fundamentals Annual
+comp_raw <- dbGetQuery(wrds, "
+  SELECT a.gvkey, a.fyear, a.datadate, a.cusip,
+         COALESCE(a.sich, b.sic::integer) AS sic,
+         a.at, a.oibdp, a.ib, a.oancf, a.ceq, a.prcc_f, a.csho, a.dltt, a.dlc
+  FROM comp.funda AS a
+  LEFT JOIN comp.company AS b
+    ON a.gvkey = b.gvkey
+  WHERE a.indfmt  = 'INDL'
+    AND a.datafmt = 'STD'
+    AND a.popsrc  = 'D'
+    AND a.consol  = 'C'
+    AND a.fyear BETWEEN 2006 AND 2024
+")
+saveRDS(comp_raw, "data/compustat_raw.rds")
+
+# 2. CRSP Monthly Stock File
+crsp_raw <- dbGetQuery(wrds, "
+  SELECT permno, date, ret, prc, shrout
+  FROM crsp.msf
+  WHERE date BETWEEN '2007-01-01' AND '2025-12-31'
+")
+saveRDS(crsp_raw, "data/crsp_raw.rds")
+
+# 3. CRSP/Compustat Merged (CCM) Linking Table
+ccm_raw <- dbGetQuery(wrds, "
+  SELECT gvkey, lpermno AS permno, linkdt, linkenddt, linktype, linkprim
+  FROM crsp.ccmxpf_linktable
+  WHERE linktype IN ('LU', 'LC')
+    AND linkprim IN ('P', 'C')
+")
+saveRDS(ccm_raw, "data/ccm_link.rds")
+
+# 4. ISS Directors (US) — check exact schema/table name on your WRDS account first
+dbGetQuery(wrds, "
+  SELECT table_schema, table_name
+  FROM information_schema.tables
+  WHERE table_name ILIKE '%director%'
+")
+
+# Update schema.table below if your account uses iss.directors or risk.directors
+iss_raw <- dbGetQuery(wrds, "
+  SELECT *
+  FROM risk.rmdirectors
+  WHERE year BETWEEN 2007 AND 2024
+")
+saveRDS(iss_raw, "data/iss_directors_raw.rds")
+
+dbDisconnect(wrds)
+```
+
+```{r clean-compustat-and-crsp, include=FALSE}
+# Partner B: Load raw Compustat & CRSP and construct financial/return variables
+comp_raw <- readRDS("data/compustat_raw.rds")
+crsp_raw <- readRDS("data/crsp_raw.rds")
+
+comp_clean <- comp_raw %>%
+  filter(!is.na(gvkey), !is.na(fyear), at > 0) %>%
+  distinct(gvkey, fyear, .keep_all = TRUE) %>%
+  arrange(gvkey, fyear) %>%
+  group_by(gvkey) %>%
+  mutate(
+  lag_at = if_else(fyear == lag(fyear) + 1L, lag(at), NA_real_)
+) %>%
+  ungroup() %>%
+  filter(!is.na(lag_at), lag_at > 0) %>%
+  mutate(
+    size         = log(at),
+    leverage     = (coalesce(dltt, 0) + coalesce(dlc, 0)) / at,
+    roa          = oibdp / at,
+    tobins_q     = (at - ceq + prcc_f * csho) / at,
+    abs_accruals = abs((ib - oancf) / lag_at),
+    sic2         = substr(as.character(sic), 1, 2)
+  ) %>% 
+  select(gvkey, fyear, datadate, cusip, sic2, size, leverage,
+       roa, tobins_q, abs_accruals)
+
+crsp_clean <- crsp_raw %>%
+  filter(!is.na(permno), !is.na(date)) %>%
+  mutate(
+    ret = as.numeric(ret),
+    year = lubridate::year(date),
+    month = lubridate::month(date)
+  ) %>%
+  filter(is.finite(ret), ret >= -1) %>%
+  group_by(permno, year) %>%
+  summarise(
+    ret_12m = prod(1 + ret) - 1,
+    n_rows = n(),
+    n_months = n_distinct(month),
+    .groups = "drop"
+  ) %>%
+  filter(n_rows == 12L, n_months == 12L) %>%
+  arrange(permno, year) %>%
+  group_by(permno) %>%
+  mutate(
+    ret_12m_fwd = if_else(year + 1L == lead(year),
+                          lead(ret_12m), NA_real_)
+  ) %>%
+  ungroup() %>%
+  select(permno, year, ret_12m, ret_12m_fwd)
+
+saveRDS(comp_clean, "data/comp_clean.rds")
+saveRDS(crsp_clean, "data/crsp_clean.rds")
+```
+
+```{r clean-iss-and-merge, include=FALSE}
+iss_raw    <- readRDS("data/iss_directors_raw.rds")
+ccm_raw    <- readRDS("data/ccm_link.rds")
+comp_clean <- readRDS("data/comp_clean.rds")
+crsp_clean <- readRDS("data/crsp_clean.rds")
+
+# 1. Clean ISS Directors & aggregate to firm-year
+board_yr <- iss_raw %>%
+  filter(!is.na(cusip), !is.na(year)) %>%
+  mutate(
+    cusip6        = substr(str_trim(as.character(cusip)), 1, 6),
+    is_indep      = classification %in% c("I", "I-NED"),
+    outside_seats = coalesce(as.numeric(outside_public_boards), 0),
+    is_busy_dir   = if_else(is_indep & outside_seats >= 3, 1, 0)
+  ) %>%
+  group_by(cusip6, year) %>%
+  summarise(
+    board_size     = n(),
+    n_indep        = sum(is_indep, na.rm = TRUE),
+    n_busy_indep   = sum(is_busy_dir, na.rm = TRUE),
+    pct_indep      = n_indep / board_size,
+    pct_busy_indep = if_else(n_indep > 0, n_busy_indep / n_indep, NA_real_),
+    busy_board     = if_else(pct_busy_indep >= 0.5, 1, 0),
+    .groups        = "drop"
+  ) %>%
+  filter(board_size >= 3, n_indep >= 1)
+
+# 2. Prepare Compustat 6-digit CUSIP & clean CCM date-valid link
+comp_keyed <- comp_clean %>%
+  filter(!is.na(cusip)) %>%
+  mutate(
+    cusip6   = substr(str_trim(as.character(cusip)), 1, 6),
+    datadate = as.Date(datadate)
+  ) %>%
+  distinct(cusip6, fyear, .keep_all = TRUE)
+
+ccm_clean <- ccm_raw %>%
+  filter(!is.na(gvkey), !is.na(permno)) %>%
+  mutate(
+    linkdt    = as.Date(linkdt),
+    linkenddt = coalesce(as.Date(linkenddt), as.Date("2099-12-31"))
+  ) %>%
+  select(gvkey, permno, linkdt, linkenddt)
+
+# 3. Winsorize helper (1% / 99%)
+winsorize <- function(x, p = 0.01) {
+  q <- quantile(x, probs = c(p, 1 - p), na.rm = TRUE)
+  pmin(pmax(x, q[1]), q[2])
+}
+
+# 4. Merge ISS + Compustat + CRSP (with CCM date validation) and freeze master_panel.rds
+master_panel <- board_yr %>%
+  inner_join(comp_keyed, by = c("cusip6", "year" = "fyear")) %>%
+  inner_join(ccm_clean, by = "gvkey", relationship = "many-to-many") %>%
+  filter(datadate >= linkdt, datadate <= linkenddt) %>%
+  distinct(gvkey, year, .keep_all = TRUE) %>%
+  inner_join(crsp_clean, by = c("permno", "year")) %>%
+  mutate(across(c(roa, tobins_q, abs_accruals, ret_12m_fwd, leverage), winsorize))
+
+saveRDS(board_yr, "data/board_yr.rds")
+saveRDS(master_panel, "data/master_panel.rds")
+```
+
+# Introduction and Research Questions
+
+Independent directors monitor management on behalf of shareholders and advise executives on strategic decisions. Serving on multiple boards can give directors experience and professional networks that benefit the firms they oversee. However, it can also leave them with less time and attention for each firm. These competing explanations lead to different predictions about how board busyness relates to firm outcomes.
+
+The **busyness hypothesis** emphasizes the limits on directors' time and attention. Fich and Shivdasani (2006) find that firms with busy boards have lower market-to-book ratios, weaker operating profitability, and a weaker relationship between poor performance and CEO turnover. The **reputation and advising perspective** offers a different explanation: multiple appointments may reflect directors' reputation and expertise rather than a lack of attention. Ferris, Jagannathan, and Pritchard (2003) find that better firm performance predicts more board appointments for directors, while Field, Lowry, and Mkrtchyan (2013) find that busy boards are positively associated with firm value among IPO firms, which are likely to rely more heavily on board advice.
+
+We examine these competing predictions using 23,925 U.S. firm-year observations from 2007 to 2024, combining data from ISS Directors, Compustat, and CRSP. In our sample, 39.6% of firm-years have at least one busy independent director, but only 0.7% meet the traditional busy-board threshold, which requires at least half of the independent directors to be classified as busy. The average share of busy independent directors declined overall, from approximately 11% in 2007 to 5% in 2024 (Figure 1). Because few firm-years meet the traditional cutoff, we also examine the continuous share of busy independent directors.
+
+We ask three research questions:
+
+1. **Operating performance and valuation:** Is board busyness associated with operating profitability, measured by return on assets (ROA), or with market valuation, measured by Tobin's Q?
+2. **Financial reporting:** Is board busyness associated with higher absolute total accruals? We use this measure to capture accrual magnitude, not as a direct measure of earnings manipulation.
+3. **Stock returns:** Does board busyness predict raw stock returns in the following year? This analysis tests for a predictive relationship, not whether investors fully price board busyness.
+
+# Literature Review and Hypothesis Development
+
+## Competing Perspectives on Multiple Directorships
+
+The busyness hypothesis argues that directors who serve on several boards have less time to monitor management at each firm. Fich and Shivdasani (2006) classify a board as busy when at least half of its outside directors hold three or more directorships. They find that firms with busy boards have lower market-to-book ratios, weaker operating profitability, and a weaker relationship between poor performance and CEO turnover. Cashman, Gillan, and Jun (2012) also find an overall negative association between board busyness and firm performance, but show that the results depend on sample composition and model specification, particularly whether firm fixed effects are included.
+
+The reputation and advising perspective offers a competing explanation. Directors may receive multiple appointments because firms value their experience, expertise, or professional networks. Ferris, Jagannathan, and Pritchard (2003) find that better firm performance predicts more appointments for directors and that directors with multiple appointments do not appear to shirk board committee responsibilities. Field, Lowry, and Mkrtchyan (2013) find a positive association between busy boards and firm value among IPO firms, which are likely to rely more heavily on board advice. Together, these findings suggest that a positive association may reflect either the value directors bring or the tendency of better-performing firms to attract directors who already hold other appointments. Our analysis does not distinguish between these explanations.
+
+The monitoring argument also applies to financial reporting. Ferris and Liao (2019) find that firms with a higher proportion of busy independent directors engage in more earnings management and that busier independent audit committees are associated with poorer reporting quality. In our analysis, we use absolute total accruals scaled by lagged assets to measure the magnitude of accruals. Because total accruals include normal accruals arising from business operations, a positive association would be consistent with the monitoring concern, but would not by itself establish earnings management.
+
+## Hypotheses
+
+1. **H1: Operating performance and valuation.** Under the busyness hypothesis, a higher share of busy independent directors is associated with lower ROA and lower Tobin's Q. Under the reputation and advising perspective, these associations may instead be non-negative. We examine ROA and Tobin's Q separately because current operating profitability and market valuation need not move together.
+
+2. **H2: Financial reporting.** A higher share of busy independent directors is associated with higher absolute total accruals scaled by lagged assets. This prediction follows from the monitoring argument, although our measure does not isolate discretionary accruals.
+
+3. **H3: Stock returns.** Board busyness is associated with raw stock returns in the following year. We do not predict a positive or negative sign, so we test this against a null hypothesis of no association. Because the outcome is a raw return, the test does not establish whether board busyness predicts abnormal returns or whether investors fully incorporate it into current prices.
+
+
+# Data Overview and Sample Construction
+
+Our empirical sample merges three Wharton Research Data Services (WRDS) datasets covering U.S. public firms from 2007 to 2024: **ISS Directors (US)** (`risk.rmdirectors`), **Compustat Fundamentals Annual** (`comp.funda` joined with `comp.company`), and **CRSP Monthly Stock File** (`crsp.msf` linked via `crsp.ccmxpf_linktable`).
+
+- **Board & Director Measures (ISS Directors):** We identify independent directors (standardizing `"I"` and `"I-NED"` classifications), flag directors holding three or more outside public company seats, and aggregate to the firm-year level. We retain firm-years with at least three total directors (`board_size >= 3`) and at least one independent director (`n_indep >= 1`), constructing `pct_busy_indep`, the binary `busy_board` indicator ($\ge 50\%$ busy independent directors), and `pct_indep`.
+- **Financial Fundamentals & Accruals (Compustat):** We compute operating profitability (`roa = oibdp / at`), market valuation (`tobins_q = (at - ceq + prcc_f * csho) / at`), firm size (`size = log(at)`), financial leverage (`leverage = (dltt + dlc) / at`), two-digit SIC codes (`sic2`), and lagged-asset-scaled absolute total accruals (`abs_accruals = abs((ib - oancf) / lag(at))`).
+- **Stock Returns & Linking (CRSP & CCM):** We compound 12 monthly returns per `permno`-year into `ret_12m` and shift forward one year (`lead()`) to obtain `ret_12m_fwd`. After merging across ISS, Compustat, CCM, and CRSP and removing duplicate firm-years, continuous financial ratios are winsorized at the 1st and 99th percentiles to limit extreme-outlier distortion.
+
+```{r sample-waterfall, message=FALSE, warning=FALSE}
+board_yr   <- readRDS("data/board_yr.rds")
+comp_clean <- readRDS("data/comp_clean.rds")
+df         <- readRDS("data/master_panel.rds")
+
+waterfall <- tibble::tribble(
+  ~Step, ~Description, ~Observations,
+  "1", "Cleaned ISS firm-year board sample (board_size >= 3, n_indep >= 1)", nrow(board_yr),
+  "2", "Cleaned Compustat firm-year observations (comp_clean.rds)", nrow(comp_clean),
+  "3", "Final merged & winsorized analysis panel (2007–2024, master_panel.rds)", nrow(df)
+)
+
+kable(
+  waterfall,
+  col.names = c("Step", "Sample Construction / Filtering Step", "Observations"),
+  caption = "Sample Construction and Filtering Summary",
+  booktabs = TRUE
+) %>%
+  kable_styling(latex_options = c("hold_position"))
+```
+
+```{r}
+var_defs <- tibble::tribble(
+  ~Variable, ~Source, ~Definition,
+  "busy_director", "ISS Directors", "Indicator equal to 1 if an independent director ('I' or 'I-NED') holds 3 or more outside public board seats.",
+  "pct_busy_indep", "ISS Directors", "Share of independent directors on the firm's board classified as busy directors in year t.",
+  "busy_board", "ISS Directors", "Binary indicator equal to 1 if 50% or more of independent directors are busy directors.",
+  "board_size", "ISS Directors", "Total number of directors serving on the board in year t (sample requires >= 3).",
+  "pct_indep", "ISS Directors", "Share of total board seats held by independent directors.",
+  "roa", "Compustat", "Operating income before depreciation (oibdp) divided by total assets (at), winsorized at 1%/99%.",
+  "tobins_q", "Compustat", "Market value of equity plus book debt proxy divided by total assets: (at - ceq + prcc_f * csho) / at.",
+  "abs_accruals", "Compustat", "Absolute total accruals scaled by lagged total assets: abs((ib - oancf) / lag(at)).",
+  "size", "Compustat", "Natural logarithm of total assets: log(at).",
+  "leverage", "Compustat", "Total debt (dltt + dlc) divided by total assets (at), winsorized at 1%/99%.",
+  "ret_12m_fwd", "CRSP", "Forward 12-month compounded buy-and-hold stock return in year t+1, winsorized at 1%/99%."
+)
+
+kable(var_defs, caption = "Variable Definitions and Data Sources") %>%
+  kableExtra::kable_styling(latex_options = c("hold_position", "striped"), font_size = 9) %>%
+  kableExtra::column_spec(3, width = "9.5cm")
+```
+
+# Empirical Findings
+
+## Descriptive Statistics and Time Trends
+
+Our merged sample consists of **23,925 firm-year observations** from 2007 to 2024 across ISS Directors (US), Compustat, and CRSP. As shown in Table 3, the average board has 9.46 directors (`board_size` median = 9) with 80.3% independent representation (`pct_indep` median = 83.3%). On average, 7.4% of independent directors sit on three or more outside public boards (`pct_busy_indep`). Notably, only 0.7% of firm-years meet the strict 50% `busy_board` threshold used in earlier pre-2007 studies, reflecting a major structural shift in U.S. corporate governance.
+
+```{r table-summary-stats}
+library(knitr)
+library(kableExtra)
+
+df <- readRDS("data/master_panel.rds") %>%
+  mutate(has_busy_dir = if_else(n_busy_indep >= 1, "Has Busy Director", "No Busy Director"))
+
+df %>%
+  select(board_size, pct_indep, pct_busy_indep, busy_board,
+         size, leverage, roa, tobins_q, abs_accruals, ret_12m_fwd) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "val") %>%
+  group_by(Variable) %>%
+  summarise(
+    N      = sum(!is.na(val)),
+    Mean   = mean(val, na.rm = TRUE),
+    SD     = sd(val, na.rm = TRUE),
+    P25    = quantile(val, 0.25, na.rm = TRUE),
+    Median = median(val, na.rm = TRUE),
+    P75    = quantile(val, 0.75, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  kable(digits = 3, caption = "Summary Statistics (2007–2024)") %>%
+  kable_styling(latex_options = c("hold_position", "striped"))
+```
+
+Figure 1 illustrates this long-term trend: the average share of busy independent directors declined steadily from over 11% in 2007 to roughly 5% in 2024. This downward trajectory aligns with stricter proxy-advisor and institutional investor overboarding guidelines adopted over the past two decades. Because the strict 50% cutoff is rare in modern boards, we also examine whether a firm has at least one busy independent director (`has_busy_dir`) and use continuous `pct_busy_indep` in our regression models.
+
+```{r plot-busy-trends-and-outcomes, fig.width=7, fig.height=4}
+df %>%
+  group_by(year) %>%
+  summarise(mean_pct_busy = mean(pct_busy_indep, na.rm = TRUE), .groups = "drop") %>%
+  ggplot(aes(x = year, y = mean_pct_busy)) +
+  geom_line(color = "#1D4ED8", linewidth = 1.1) +
+  geom_point(color = "#1D4ED8", size = 2) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(
+    title = "Figure 1: Average Share of Busy Independent Directors (2007–2024)",
+    x = "Year",
+    y = "Busy Independent Directors (%)"
+  ) +
+  theme_minimal()
+```
+
+## Univariate Comparisons, Selection Effects, and Portfolio Sorts
+
+Table 4 and Figure 2 compare firm characteristics and outcomes between firm-years with at least one busy independent director (9,565 observations) and those with none (14,360 observations), using Welch two-sample *t*-tests to assess statistical significance. In raw univariate averages, firms with busy directors exhibit slightly higher operating profitability (mean ROA of 0.1240 vs. 0.1189), marginally higher market valuations (mean Tobin's Q of 1.9823 vs. 1.9676), virtually identical earnings quality (mean absolute accruals of 0.0608 vs. 0.0605), and slightly higher forward 12-month stock returns (11.97% vs. 11.44%).
+
+```{r table-difference-tests}
+vars_to_test <- c("size", "board_size", "roa", "tobins_q", "abs_accruals", "ret_12m_fwd")
+
+diff_table <- map_dfr(vars_to_test, function(v) {
+  g1 <- df %>% filter(has_busy_dir == "Has Busy Director") %>% pull(!!sym(v))
+  g0 <- df %>% filter(has_busy_dir == "No Busy Director") %>% pull(!!sym(v))
+  tt <- t.test(g1, g0)
+  tibble(
+    Variable        = v,
+    `Busy Mean`     = mean(g1, na.rm = TRUE),
+    `Non-Busy Mean` = mean(g0, na.rm = TRUE),
+    Difference      = `Busy Mean` - `Non-Busy Mean`,
+    `t-stat`        = unname(tt$statistic),
+    `p-value`       = tt$p.value
+  )
+})
+
+diff_table %>%
+  kable(digits = 4, caption = "Welch Two-Sample t-Tests: Busy vs. Non-Busy Boards") %>%
+  kable_styling(latex_options = c("hold_position", "striped"))
+```
+
+```{r plot-outcomes-by-busyness, fig.width=8, fig.height=4.5}
+df %>%
+  select(has_busy_dir, roa, tobins_q, abs_accruals, ret_12m_fwd) %>%
+  pivot_longer(-has_busy_dir, names_to = "Metric", values_to = "Value") %>%
+  group_by(has_busy_dir, Metric) %>%
+  summarise(mean_val = mean(Value, na.rm = TRUE), .groups = "drop") %>%
+  mutate(Metric = recode(Metric,
+    roa          = "ROA",
+    tobins_q     = "Tobin's Q",
+    abs_accruals = "Abs. Accruals",
+    ret_12m_fwd  = "Forward 12m Return"
+  )) %>%
+  ggplot(aes(x = has_busy_dir, y = mean_val, fill = has_busy_dir)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  facet_wrap(~Metric, scales = "free_y") +
+  scale_fill_manual(values = c("Has Busy Director" = "#1D4ED8", "No Busy Director" = "#64748B")) +
+  labs(
+    title = "Figure 2: Firm Outcomes by Board Busyness (2007–2024)",
+    x = NULL,
+    y = "Sample Mean"
+  ) +
+  theme_minimal()
+```
+
+To examine whether the modest univariate return difference in Table 4 persists across market cycles, Figure 2B plots the annual equal-weighted forward 12-month stock return (`ret_12m_fwd`) separately for firms with and without busy independent directors from 2007 to 2023.
+
+```{r plot-annual-returns, fig.width=7.5, fig.height=4.2}
+df %>%
+  mutate(has_busy_dir = if_else(n_busy_indep >= 1, "Has Busy Director", "No Busy Director")) %>%
+  filter(!is.na(ret_12m_fwd)) %>%
+  group_by(year, has_busy_dir) %>%
+  summarise(mean_ret = mean(ret_12m_fwd, na.rm = TRUE), .groups = "drop") %>%
+  ggplot(aes(x = year, y = mean_ret, color = has_busy_dir)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "#9CA3AF") +
+  geom_line(linewidth = 1) +
+  geom_point(size = 1.8) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  scale_color_manual(values = c("Has Busy Director" = "#1D4ED8", "No Busy Director" = "#64748B")) +
+  labs(
+    title = "Annual Equal-Weighted Forward 12-Month Returns by Board Busyness",
+    x = "Portfolio Formation Year",
+    y = "Mean Forward 12m Return",
+    color = NULL
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+As shown in Figure 2B, the two portfolios track each other closely across bull and bear markets, including the 2008 financial crisis recovery and the 2020–2022 cycle, with no consistent year-by-year outperformance by either group. This visual pattern reinforces our regression finding in Section 4.5 that board busyness does not generate predictable abnormal returns.
+
+Crucially, Table 4 also reveals strong positive selection: firms with busy independent directors are substantially larger (`size`) and have larger boards (`board_size`) than firms without busy directors. At first glance, raw outcome comparisons appear consistent with the Reputation Hypothesis, that larger, more profitable firms recruit well-connected directors, rather than monitoring failure. However, univariate *t*-tests cannot separate genuine governance effects from firm size and industry composition.
+
+## Firm-Size and Industry Heterogeneity
+
+To explore whether the advising-versus-monitoring trade-off varies across firms, Figure 3 stratifies the sample at median firm size (`size`), following Field, Lowry, and Mkrtchyan (2013). Separating small/mid-cap firms from large-cap firms tests whether any profitability or valuation premium is concentrated among smaller firms that benefit from external board networks, rather than large firms where monitoring demands dominate.
+
+```{r plot-size-heterogeneity, fig.width=8, fig.height=4.8}
+df %>%
+  mutate(size_group = if_else(size >= median(size, na.rm = TRUE),
+                              "Large Firms\n(Above Median)",
+                              "Small/Mid Firms\n(Below Median)")) %>%
+  select(size_group, has_busy_dir, roa, tobins_q, abs_accruals, ret_12m_fwd) %>%
+  pivot_longer(c(roa, tobins_q, abs_accruals, ret_12m_fwd),
+               names_to = "Metric", values_to = "Value") %>%
+  group_by(size_group, has_busy_dir, Metric) %>%
+  summarise(mean_val = mean(Value, na.rm = TRUE), .groups = "drop") %>%
+  mutate(Metric = recode(Metric,
+    roa          = "ROA",
+    tobins_q     = "Tobin's Q",
+    abs_accruals = "Abs. Accruals",
+    ret_12m_fwd  = "Forward 12m Return"
+  )) %>%
+  ggplot(aes(x = size_group, y = mean_val, fill = has_busy_dir)) +
+  geom_col(position = position_dodge(width = 0.7), width = 0.6) +
+  facet_wrap(~Metric, scales = "free_y") +
+  scale_fill_manual(values = c("Has Busy Director" = "#1D4ED8", "No Busy Director" = "#64748B")) +
+  labs(
+    title = "Figure 3: Board Busyness Outcomes by Firm Size (2007–2024)",
+    x = NULL, y = "Group Mean", fill = NULL
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom", axis.text.x = element_text(size = 8.5))
+```
+
+Finally, Figure 4 ranks the top 10 two-digit SIC industries (with at least 100 firm-years) by average busy independent director share. Substantial cross-industry clustering confirms that certain sectors rely much more heavily on multi-board directors, underscoring why our panel regressions in Section 4.5 control for both two-digit SIC industry and year fixed effects.
+
+```{r plot-industry-busyness, fig.width=7.5, fig.height=4.2}
+df %>%
+  group_by(sic2) %>%
+  summarise(
+    n_obs         = n(),
+    mean_pct_busy = mean(pct_busy_indep, na.rm = TRUE),
+    .groups       = "drop"
+  ) %>%
+  filter(n_obs >= 100) %>%
+  slice_max(mean_pct_busy, n = 10) %>%
+  ggplot(aes(x = reorder(sic2, mean_pct_busy), y = mean_pct_busy)) +
+  geom_col(fill = "#0F766E", width = 0.65) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(
+    title = "Figure 4: Top 10 Two-Digit SIC Industries by Busy Independent Director Share",
+    x = "2-Digit SIC Code",
+    y = "Mean Busy Independent Directors (%)"
+  ) +
+  theme_minimal()
+```
+Figure 3 reveals an asymmetric size pattern. Among large firms (above median size), firms with at least one busy independent director exhibit higher mean ROA, higher Tobin's Q, and slightly higher absolute accruals than non-busy peers, whereas among small/mid-cap firms, non-busy firms have slightly higher average ROA and Tobin's Q. Meanwhile, forward 12-month returns are modestly higher for busy-director firms in both size groups. Figure 4 further highlights strong sector concentration: capital-intensive and regulated industries, such as Petroleum Refining (SIC 29), Communications (SIC 48), Printing and Publishing (SIC 27), and Air Transportation (SIC 45), average over 10% busy independent directors, confirming that industry fixed effects are essential to avoid sector-driven confounding.
+
+## Correlation Analysis and Busyness Intensity
+
+Before estimating multivariate regressions, Table 5 presents Pearson correlations across our governance, financial, and return variables to check for multicollinearity and examine pairwise associations.
+
+```{r table-correlations}
+corr_vars <- df %>%
+  select(
+    `pct_busy_indep`, `board_size`, `pct_indep`, `size`, `leverage`,
+    `roa`, `tobins_q`, `abs_accruals`, `ret_12m_fwd`
+  )
+
+cor_mat <- cor(corr_vars, use = "pairwise.complete.obs") %>%
+  round(3)
+
+rownames(cor_mat) <- c(
+  "(1) pct_busy_indep", "(2) board_size", "(3) pct_indep",
+  "(4) size", "(5) leverage", "(6) roa",
+  "(7) tobins_q", "(8) abs_accruals", "(9) ret_12m_fwd"
+)
+colnames(cor_mat) <- paste0("(", 1:9, ")")
+
+cor_mat %>%
+  as_tibble(rownames = "Variable") %>%
+  kable(caption = "Pearson Correlation Matrix (2007–2024)") %>%
+  kable_styling(latex_options = c("hold_position", "striped"), font_size = 9)
+```
+
+Finally, treating board busyness as a binary indicator may mask differences between having a single well-connected director and having a heavily overcommitted board. Table 6 splits firm-years into three intensity tiers, **0 busy directors**, **1 busy director**, and **2 or more busy directors**, to test whether operating performance, valuation, and accruals shift monotonically as busyness intensifies.
+
+```{r table-busyness-intensity}
+df %>%
+  mutate(busy_tier = case_when(
+    n_busy_indep == 0 ~ "0 Busy Directors",
+    n_busy_indep == 1 ~ "1 Busy Director",
+    n_busy_indep >= 2 ~ "2+ Busy Directors"
+  )) %>%
+  mutate(busy_tier = factor(busy_tier, levels = c("0 Busy Directors", "1 Busy Director", "2+ Busy Directors"))) %>%
+  group_by(busy_tier) %>%
+  summarise(
+    N          = n(),
+    Size       = mean(size, na.rm = TRUE),
+    ROA        = mean(roa, na.rm = TRUE),
+    `Tobin's Q` = mean(tobins_q, na.rm = TRUE),
+    Accruals   = mean(abs_accruals, na.rm = TRUE),
+    `Fwd Ret`  = mean(ret_12m_fwd, na.rm = TRUE),
+    .groups    = "drop"
+  ) %>%
+  rename(`Busyness Tier` = busy_tier) %>%
+  
+  kable(digits = 4,
+        caption = "Firm Characteristics and Outcomes by Busyness Intensity") %>%
+  kable_styling(latex_options = c("hold_position", "striped"), font_size = 9)
+```
+Table 5 confirms that multicollinearity is not a concern in our regression specifications: the highest correlation among explanatory variables is between size and board_size ($r = 0.588$), well below conventional thresholds. Table 6 uncovers an instructive non-linear pattern across busyness intensity tiers. As boards move from 0 to 1 to 2+ busy directors, average firm size increases monotonically ($8.05 \rightarrow 8.62 \rightarrow 9.39$) alongside ROA ($0.1189 \rightarrow 0.1233 \rightarrow 0.1254$). However, Tobin's Q and forward 12-month returns peak at 1 busy director ($1.9962$ and $12.46\%$) and dip below the 0-busy-director baseline at 2+ busy directors ($1.9564$ and $11.06\%$), suggesting diminishing marginal benefits once multiple directors hold heavy outside commitments.
+
+## Regression Analysis
+
+To test our three hypotheses while controlling for observable firm characteristics, industry composition, and macroeconomic time trends, we estimate two-way fixed-effects panel regressions of the form:
+
+$$Y_{i,t} = \beta_1 \text{Busyness}_{i,t} + \gamma' X_{i,t} + \alpha_{\text{SIC2}} + \delta_t + \varepsilon_{i,t}$$
+
+where $Y_{i,t}$ denotes one of our four outcome measures—operating profitability (`roa`), market valuation (`tobins_q`), earnings quality (`abs_accruals`), or forward 12-month buy-and-hold stock returns (`ret_12m_fwd`)—and $X_{i,t}$ is a vector of control variables comprising firm size (`size`), financial leverage (`leverage`), log board size (`log(board_size)`), and board independence (`pct_indep`). All specifications include two-digit SIC industry fixed effects ($\alpha_{\text{SIC2}}$) and fiscal-year fixed effects ($\delta_t$), with standard errors clustered at the firm (`gvkey`) level to account for serial correlation within firms over time.
+
+```{r reg-tables, results='asis', message=FALSE, warning=FALSE}
+library(fixest)
+
+df <- readRDS("data/master_panel.rds")
+
+# Baseline models (busy_board)
+m_roa <- feols(roa ~ busy_board + size + leverage + log(board_size) + pct_indep | sic2 + year,
+               data = df, cluster = ~gvkey)
+m_q   <- feols(tobins_q ~ busy_board + size + leverage + log(board_size) + pct_indep | sic2 + year,
+               data = df, cluster = ~gvkey)
+m_acc <- feols(abs_accruals ~ busy_board + size + leverage + log(board_size) + pct_indep | sic2 + year,
+               data = df, cluster = ~gvkey)
+m_ret <- feols(ret_12m_fwd ~ busy_board + size + leverage + log(board_size) + pct_indep | sic2 + year,
+               data = df, cluster = ~gvkey)
+
+# Robustness models (pct_busy_indep)
+r_roa <- feols(roa ~ pct_busy_indep + size + leverage + log(board_size) + pct_indep | sic2 + year,
+               data = df, cluster = ~gvkey)
+r_q   <- feols(tobins_q ~ pct_busy_indep + size + leverage + log(board_size) + pct_indep | sic2 + year,
+               data = df, cluster = ~gvkey)
+r_acc <- feols(abs_accruals ~ pct_busy_indep + size + leverage + log(board_size) + pct_indep | sic2 + year,
+               data = df, cluster = ~gvkey)
+r_ret <- feols(ret_12m_fwd ~ pct_busy_indep + size + leverage + log(board_size) + pct_indep | sic2 + year,
+               data = df, cluster = ~gvkey)
+
+etable(
+  m_roa, m_q, m_acc, m_ret,
+  headers = c("ROA", "Tobin's Q", "Abs. Accruals", "Fwd 12m Return"),
+  dict = c(
+    busy_board = "Busy Board (>=50%)",
+    size = "Firm Size",
+    leverage = "Leverage",
+    "log(board_size)" = "Log(Board Size)",
+    pct_indep = "Board Independence",
+    sic2 = "2-Digit SIC",
+    year = "Fiscal Year",
+    gvkey = "gvkey"
+  ),
+  se.below = TRUE,
+  signif.code = c("***" = 0.01, "**" = 0.05, "*" = 0.10),
+  fitstat = ~ n + r2 + wr2,
+  tex = knitr::is_latex_output(),
+  title = "Baseline Panel Regressions: Busy Board Indicator (2007--2024)"
+)
+
+etable(
+  r_roa, r_q, r_acc, r_ret,
+  headers = c("ROA", "Tobin's Q", "Abs. Accruals", "Fwd 12m Return"),
+  dict = c(
+    pct_busy_indep = "Share of Busy Indep. Directors",
+    size = "Firm Size",
+    leverage = "Leverage",
+    "log(board_size)" = "Log(Board Size)",
+    pct_indep = "Board Independence",
+    sic2 = "2-Digit SIC",
+    year = "Fiscal Year",
+    gvkey = "gvkey"
+  ),
+  se.below = TRUE,
+  signif.code = c("***" = 0.01, "**" = 0.05, "*" = 0.10),
+  fitstat = ~ n + r2 + wr2,
+  tex = knitr::is_latex_output(),
+  title = "Robustness Regressions: Continuous Share of Busy Independent Directors (2007--2024)"
+)
+```
+
+### Baseline Findings: Binary Busy-Board Indicator (`busy_board`)
+Table 7 reports the baseline fixed-effects estimates using the traditional binary busy_board indicator (equal to 1 when at least 50% of independent directors hold three or more outside public directorships). Across all four dependent variables, the estimated coefficients on busy_board are statistically indistinguishable from zero at conventional levels: $-0.0043$ ($\text{SE} = 0.0080$) for ROA, $-0.0635$ ($\text{SE} = 0.0940$) for Tobin's Q, $-0.0040$ ($\text{SE} = 0.0050$) for absolute accruals, and $0.0236$ ($\text{SE} = 0.0273$) for forward 12-month stock returns.
+
+This lack of statistical precision reflects the structural shift documented in Section 4.1: because institutional investor overboarding policies reduced the prevalence of boards crossing the 50% threshold to just 0.7% of firm-years between 2007 and 2024, the binary indicator has very limited within-industry, within-year variation. Meanwhile, the control variables behave in line with corporate finance theory: larger firms (size) and more levered firms (leverage) exhibit lower Tobin's Q ($-0.0693^{***}$ and $-0.4961^{***}$, respectively), while larger firms and larger boards report significantly lower absolute accruals ($-0.0063^{***}$ and $-0.0087^{***}$), consistent with stronger internal financial reporting controls.
+
+### Robustness Findings: Continuous Busyness Intensity (`pct_busy_indep`)
+
+To capture variation across the full distribution of board busyness, Table 8 replaces the binary cutoff with the continuous share of busy independent directors (`pct_busy_indep`):
+
+1. **Operating Performance and Valuation (Hypothesis 1):** In Column (1), the coefficient on `pct_busy_indep` for ROA is $-0.0054$ ($\text{SE} = 0.0104$) and statistically insignificant. Notably, whereas the univariate comparison in Table 4 showed a raw ROA advantage of $+0.0051$ ($p < 0.001$) for firms with busy directors, that premium disappears once firm size, industry, and year fixed effects are held constant. In Column (2), `pct_busy_indep` enters positively in the Tobin's Q regression with a coefficient of $0.3037$ ($\text{SE} = 0.1593$, marginally significant at the 10% level). In economic terms, a 10-percentage-point increase in `pct_busy_indep` is associated with a $0.0304$ higher Tobin's Q, or roughly $1.5\%$ of the $1.973$ sample mean. Taken together, our 2007–2024 evidence does not support the Busyness Hypothesis prediction of lower operating profitability or discounted market valuation (Fich & Shivdasani, 2006); instead, it aligns more closely with the Reputation and Advising Hypothesis (Ferris, Jagannathan, & Pritchard, 2003; Field, Lowry, & Mkrtchyan, 2013), under which well-connected directors bring strategic networks or are selectively recruited by higher-valuation firms.
+
+2. **Earnings Quality (Hypothesis 2):** In Column (3), `pct_busy_indep` carries a positive coefficient of $0.0094$ ($\text{SE} = 0.0046$, statistically significant at the 5% level) on absolute total accruals. Because higher absolute accruals indicate larger gaps between accounting earnings and operating cash flows, this positive association supports the concern that stretched director attention can modestly reduce financial reporting oversight, though the economic magnitude remains relatively small (a 10-percentage-point increase in busy independent directors corresponds to a $0.0009$ increase in scaled accruals, compared to a sample mean of $0.061$).
+
+3. **Future Stock Market Pricing (Hypothesis 3):** In Column (4), the coefficient on `pct_busy_indep` for forward 12-month returns is $0.0037$ ($\text{SE} = 0.0217$), which is economically close to zero and statistically insignificant. Consistent with Hypothesis 3, board busyness does not generate predictable future abnormal stock returns, suggesting that equity market participants already incorporate board structure into contemporaneous valuations.
+
+#### Firm-Size Sub-Sample Check
+
+To examine whether the continuous busyness results differ by firm scale, we split the sample at median firm size (`size`) and re-estimate the baseline specification with two-way fixed effects (`sic2` and `year`) and firm-clustered standard errors (`gvkey`).
+
+```{r size-subsample-reg, results='asis', message=FALSE, warning=FALSE}
+med_size <- median(df$size, na.rm = TRUE)
+
+s_roa_lg <- feols(roa ~ pct_busy_indep + size + leverage + log(board_size) + pct_indep | sic2 + year,
+                  data = subset(df, size > med_size), cluster = ~gvkey)
+s_roa_sm <- feols(roa ~ pct_busy_indep + size + leverage + log(board_size) + pct_indep | sic2 + year,
+                  data = subset(df, size <= med_size), cluster = ~gvkey)
+
+s_q_lg   <- feols(tobins_q ~ pct_busy_indep + size + leverage + log(board_size) + pct_indep | sic2 + year,
+                  data = subset(df, size > med_size), cluster = ~gvkey)
+s_q_sm   <- feols(tobins_q ~ pct_busy_indep + size + leverage + log(board_size) + pct_indep | sic2 + year,
+                  data = subset(df, size <= med_size), cluster = ~gvkey)
+
+s_acc_lg <- feols(abs_accruals ~ pct_busy_indep + size + leverage + log(board_size) + pct_indep | sic2 + year,
+                  data = subset(df, size > med_size), cluster = ~gvkey)
+s_acc_sm <- feols(abs_accruals ~ pct_busy_indep + size + leverage + log(board_size) + pct_indep | sic2 + year,
+                  data = subset(df, size <= med_size), cluster = ~gvkey)
+
+dict_sub <- c(
+  pct_busy_indep = "Busy Share",
+  size = "Firm Size",
+  leverage = "Leverage",
+  "log(board_size)" = "Log(Board Size)",
+  pct_indep = "Board Indep.",
+  sic2 = "2-Digit SIC",
+  year = "Fiscal Year",
+  gvkey = "gvkey"
+)
+
+if (knitr::is_latex_output()) {
+  cat("\\resizebox{\\textwidth}{!}{%\n")
+}
+
+etable(
+  s_roa_lg, s_roa_sm, s_q_lg, s_q_sm, s_acc_lg, s_acc_sm,
+  headers = c("ROA (Lg)", "ROA (Sm)", "Q (Lg)", "Q (Sm)", "Acc (Lg)", "Acc (Sm)"),
+  dict = dict_sub,
+  se.below = TRUE,
+  signif.code = c("***" = 0.01, "**" = 0.05, "*" = 0.10),
+  fitstat = ~ n + r2 + wr2,
+  tex = knitr::is_latex_output(),
+  title = "Sub-Sample Regressions by Median Firm Size (2007--2024)"
+)
+
+if (knitr::is_latex_output()) {
+  cat("}\n")
+}
+```
+
+Table 9 reveals an important heterogeneity across firm scale. Among large firms (above median size), the coefficients on `pct_busy_indep` are statistically indistinguishable from zero across ROA, Tobin's Q, and absolute accruals, indicating no detectable monitoring penalty in established enterprises with deeper internal governance infrastructure. By contrast, among smaller firms (below median size), a higher share of busy independent directors is significantly associated with lower operating profitability ($\beta = -0.0303$, $p < 0.10$) and higher absolute accruals ($\beta = 0.0155$, $p < 0.05$). This pattern suggests that stretched director attention primarily affects smaller firms that rely more heavily on individual board members for oversight.
+
+
+### Methodological Caveat: Endogeneity and Selection
+
+A key limitation of observational panel regressions is endogeneity. Even with two-digit SIC and year fixed effects, director appointments are not random: as shown in Table 4, larger and more established firms are far more likely to attract multi-board directors. Consequently, the positive association between `pct_busy_indep` and Tobin's Q should be interpreted as an equilibrium association reflecting both potential advising benefits and positive firm-director matching, rather than purely causal treatment effects.
+
+Institutional overboarding guidelines from proxy advisors and major asset managers have also reshaped board composition over this period. As outside seat limits became more common, fewer boards maintained a majority of independent directors holding three or more outside public seats, which helps explain both the steady decline in average busyness from 2007 to 2024 and the low statistical precision of the binary `busy_board` indicator in modern samples.
+
+# How R Was Used in the Analysis
+
+Every stage of our empirical pipeline, from database extraction to final typesetting, was built in R and RMarkdown to ensure full reproducibility.
+
+1. **Automated Data Extraction (`DBI` and `RPostgres`):** We connected directly to the WRDS PostgreSQL server from R to query `comp.funda` (joined with `comp.company` for industry SIC codes), `crsp.msf`, `crsp.ccmxpf_linktable`, and `risk.rmdirectors`. Raw tables were cached locally as `.rds` files so the report knits cleanly without re-querying the server.
+
+2. **Data Cleaning and Variable Construction (`tidyverse` and `lubridate`):** Using `dplyr` pipelines, we standardized ISS independent-director classifications across `"I"` and `"I-NED"` codes, flagged directors with three or more outside public boards, and aggregated director-level records to the firm-year level. In Compustat, we constructed lagged total assets with `lag()` to scale absolute accruals and computed ROA, Tobin's Q, size, and leverage. In CRSP, we grouped monthly returns by `permno` and calendar year, compounded 12-month buy-and-hold returns with `prod(1 + ret) - 1`, and aligned forward returns with `lead()`.
+
+3. **Cross-Database Merging and Outlier Control:** We joined ISS Directors to Compustat using 6-digit CUSIPs (`cusip6`) and fiscal year, linked `gvkey` to `permno` via the CRSP/Compustat Merged table, and applied a custom 1st/99th-percentile winsorization function across continuous financial ratios to prevent tiny-asset denominators from distorting regressions.
+
+4. **Econometric Estimation and Reporting (`fixest`, `ggplot2`, and `kableExtra`):** We estimated fixed-effects panel regressions with two-digit SIC and year fixed effects and firm-clustered standard errors, and generated all summary tables and figures dynamically inside RMarkdown with global `echo = FALSE` so every number and chart updates automatically from the underlying data.
+
+5. **Linkage Validity and Small-Asset Ratio Winsorization:** When merging Compustat and CRSP via `crsp.ccmxpf_linktable`, we restricted links to primary valid records (`linktype` in `LU`/`LC` and `linkprim` in `P`/`C`) and extracted link effective windows (`linkdt` and `linkenddt`) alongside deduplication to preserve a clean one-to-one `gvkey`–`permno` mapping. Because accounting ratios such as `roa`, `tobins_q`, `abs_accruals`, and `leverage` scale by total assets (`at`) or lagged assets, firms with very small asset bases generate extreme denominator-driven outliers; winsorizing continuous ratios at the 1st and 99th percentiles prevents those extreme values from distorting sample means and regression slopes while retaining all 23,925 firm-years.
+
+# Conclusion, Limitations, and References
+
+## Conclusion
+
+This study examines how board busyness relates to operating performance, market valuation, earnings quality, and future stock returns across 23,925 U.S. firm-year observations from 2007 to 2024 using merged ISS Directors (US), Compustat, and CRSP data. Overall, our findings do not support a broad, across-the-board monitoring penalty from board busyness in modern U.S. corporate boards. While the share of busy independent directors declined from roughly 11% in 2007 to about 5% in 2024, leaving only 0.7% of firm-years at the traditional $\ge 50\%$ `busy_board` threshold regressions using the continuous share of busy independent directors (`pct_busy_indep`) show no statistically significant negative effect on ROA or future 12-month returns, a mild positive association with Tobin's Q ($p < 0.10$), and a small positive association with absolute accruals ($p < 0.05$). Together, these patterns highlight the importance of accounting for firm size, industry, time trends, and director selection when evaluating board governance. For corporate boards and investors, these results suggest that holding multiple outside directorships does not automatically impair operating profitability or predict future stock returns on average, so governance evaluations should weigh director expertise, board workload, and firm-specific context rather than relying on a single cutoff rule.
+
+## Limitations
+
+- **Endogeneity and Selection Bias:** Director appointments and multi-board service are endogenous rather than randomly assigned. Larger and more prominent firms are more likely to attract well-connected directors, so two-way fixed effects (`sic2` and `year`) and firm-clustered standard errors cannot fully isolate causal effects from firm-director matching.
+- **Rarity of High Busyness Thresholds:** Because stricter institutional overboarding guidelines reduced heavily overcommitted boards in post-2007 U.S. data, the binary `busy_board` ($\ge 50\%$) indicator has limited statistical power.
+- **Accrual and Return Proxies:** Absolute total accruals measure overall accrual magnitude rather than discretionary or abnormal accruals specifically, and forward 12-month buy-and-hold stock returns are raw returns rather than risk-adjusted factor alphas.
+- **Sample Coverage and Generalizability:** Requiring valid records across ISS Directors, Compustat, CCM, and CRSP restricts the sample to covered U.S. public firm-years from 2007 to 2024, which may limit generalizability to smaller unlisted firms or non-U.S. governance regimes.
+
+## References
+
+- Cashman, G. D., Gillan, S. L., & Jun, C. (2012). Going busy or getting busy? An examination of corporate boards. *Global Finance Journal*, 23(3), 241–258.
+- Ferris, S. P., Jagannathan, M., & Pritchard, A. C. (2003). Too busy to mind the business? Monitoring by directors with multiple board appointments. *The Journal of Finance*, 58(3), 1087–1111.
+- Ferris, S. P., & Liao, M.-Y. (2019). Busy boards and corporate earnings management: An international analysis. *Review of Accounting and Finance*, 18(4), 533–553.
+- Fich, E. M., & Shivdasani, A. (2006). Are busy boards effective monitors? *The Journal of Finance*, 61(2), 689–724.
+- Field, L., Lowry, M., & Mkrtchyan, A. (2013). Are busy boards detrimental? *Journal of Financial Economics*, 109(1), 63–82.
+- Wharton Research Data Services (WRDS): ISS Directors (`risk.rmdirectors`), Compustat (`comp.funda`, `comp.company`), and CRSP (`crsp.msf`, `crsp.ccmxpf_linktable`).
+
+
+
+
+
+
+
