@@ -713,7 +713,7 @@ This study examines how board busyness relates to operating performance, market 
 
 ## References
 
-- Cashman, G. D., Gillan, S. L., & Jun, C. (2012). Going busy or getting busy? An examination of corporate boards. *Global Finance Journal*, 23(3), 241–258.
+- Cashman, G. D., Gillan, S. L., & Jun, C. (2012). Going overboard? On busy directors and firm value. Journal of Banking & Finance, 36(12), 3248–3259.
 - Ferris, S. P., Jagannathan, M., & Pritchard, A. C. (2003). Too busy to mind the business? Monitoring by directors with multiple board appointments. *The Journal of Finance*, 58(3), 1087–1111.
 - Ferris, S. P., & Liao, M.-Y. (2019). Busy boards and corporate earnings management: An international analysis. *Review of Accounting and Finance*, 18(4), 533–553.
 - Fich, E. M., & Shivdasani, A. (2006). Are busy boards effective monitors? *The Journal of Finance*, 61(2), 689–724.
